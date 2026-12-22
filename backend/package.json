@@ -1,0 +1,53 @@
+{
+  "name": "facultyos-backend",
+  "version": "1.0.0",
+  "description": "Teacher AI Workflow Automation Platform - Backend API",
+  "main": "dist/server.js",
+  "scripts": {
+    "dev": "tsx watch src/server.ts",
+    "dev:worker": "tsx watch src/worker.ts",
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "start:worker": "node dist/worker.js",
+    "seed": "tsx src/scripts/seed.ts",
+    "test": "tsx src/scripts/verifyAll.ts",
+    "test:phase1": "tsx src/scripts/verifyPhase1.ts",
+    "test:features": "tsx src/scripts/verifyAllFeatures.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^3.12.0",
+    "@types/multer": "^2.3.0",
+    "@upstash/redis": "^1.41.1",
+    "bcryptjs": "^2.4.3",
+    "bullmq": "^6.9.0",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "googleapis": "^191.0.0",
+    "helmet": "^8.0.0",
+    "ioredis": "^6.2.0",
+    "jsonwebtoken": "^9.0.2",
+    "mammoth": "^1.13.1",
+    "mongoose": "^8.9.5",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.10",
+    "pdf-parse": "^2.4.5",
+    "socket.io": "^4.8.1",
+    "xlsx": "^0.18.5",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
+    "@types/cookie-parser": "^1.4.8",
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/jsonwebtoken": "^9.0.7",
+    "@types/node": "^22.10.5",
+    "@types/nodemailer": "^8.0.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
