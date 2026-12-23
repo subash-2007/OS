@@ -265,7 +265,7 @@ export const addSelectedDocumentTasks = asyncHandler<AuthenticatedRequest>(
       });
       if (resTask.task) {
         createdTasks.push(resTask.task);
-        if (!doc.relatedTaskIds.some((id) => id.equals(resTask.task!._id))) {
+        if (!doc.relatedTaskIds.some((id: Types.ObjectId) => id.equals(resTask.task!._id))) {
           doc.relatedTaskIds.push(resTask.task._id);
         }
       }

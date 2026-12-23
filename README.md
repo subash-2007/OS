@@ -80,10 +80,10 @@ npm run test:features  # Agent 02/03, Gemini 503/Schema retries, Google Sign-In,
 npm test               # End-to-end DB + API integration suite (verifyAll.ts)
 
 cd ../frontend
-npm run build          # TypeScript + Vite production build
-```
+   npm run build          # TypeScript + Vite production build
+   ```
 
----
+   ---
 
 ## Seeded Demo Accounts
 - **Super Admin:** `superadmin@college.edu` / `Admin@1234`

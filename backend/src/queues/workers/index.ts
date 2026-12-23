@@ -2,15 +2,12 @@ import { Job, Worker } from 'bullmq';
 import { Types } from 'mongoose';
 import { syncCalendarEntryToGoogle } from '../../agents/calendarAgent';
 import { dispatchReminderForJob } from '../../agents/communicationAgent';
-import { runDocumentAgent } from '../../agents/documentAgent';
 import { syncInstitutionalEmailsForTeacher } from '../../agents/emailAgent';
 import { detectAndMarkOverdueTasks } from '../../agents/taskPriorityAgent';
 import { env } from '../../config/env';
 import { createRedisConnection, isRedisConfigured } from '../../config/redis';
-import { AcademicDocument } from '../../models/AcademicDocument';
-import { AIProcessingLog } from '../../models/AIProcessingLog';
 import { EmailAccount } from '../../models/EmailAccount';
-import { orchestrateExtractionToApproval } from '../../orchestrator/orchestratorService';
+import { executeDocumentProcessingPipeline } from '../../services/documentService';
 import { dispatchDueDailyTimetableSummaries } from '../../services/personalTimetableService';
 import { processDueReminderJobs } from '../../services/reminderService';
 import { getQueue, QUEUE_NAMES, QueueJobPayload, QueueName } from '../queueManager';
@@ -59,57 +56,7 @@ async function handleQueueJob(queueName: QueueName, job: Job<QueueJobPayload>): 
   }
 
   if (queueName === 'document-intelligence' && job.data.documentId) {
-    const doc = await AcademicDocument.findById(String(job.data.documentId));
-    if (!doc) return;
-
-    try {
-      const { extractedText, result } = await runDocumentAgent({
-        filePath: doc.filePath,
-        originalName: doc.originalName,
-      });
-
-      doc.extractedText = extractedText.slice(0, 20000);
-      doc.aiSummary = result.summary;
-      doc.extractedInformation = result as unknown as Record<string, unknown>;
-      doc.processingStatus = 'PROCESSED';
-      await doc.save();
-
-      if (result.documentCategory !== 'Unrelated') {
-        await orchestrateExtractionToApproval({
-          triggerType: 'DOCUMENT',
-          sourceType: 'DOCUMENT',
-          sourceId: doc._id,
-          teacherId: doc.uploadedBy,
-          departmentId: doc.departmentId,
-          documentCategory: result.documentCategory,
-          title: result.title || doc.name,
-          summary: result.summary,
-          responsiblePerson: result.responsiblePerson ?? null,
-          venue: result.venue ?? null,
-          targetAudience: result.targetAudience ?? null,
-          importantInstructions: result.importantInstructions ?? null,
-          tasks: result.tasks,
-          confidence: result.confidence,
-          rawModelOutput: result as unknown as Record<string, unknown>,
-        });
-      }
-    } catch (err) {
-      doc.processingStatus = 'FAILED';
-      doc.errorMessage = err instanceof Error ? err.message : 'Document intelligence failed';
-      await doc.save();
-      await AIProcessingLog.create({
-        sourceType: 'DOCUMENT',
-        sourceId: doc._id,
-        teacherId: doc.uploadedBy,
-        departmentId: doc.departmentId,
-        modelProvider: 'gemini',
-        processingStatus: 'FAILED',
-        confidenceScore: 0,
-        errorDetails: doc.errorMessage,
-        processingDurationMs: 0,
-      });
-      throw err;
-    }
+    await executeDocumentProcessingPipeline(String(job.data.documentId));
     return;
   }
 

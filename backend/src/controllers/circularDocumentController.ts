@@ -8,7 +8,13 @@ import {
   getCircularDashboardData,
   ingestOrUpdateCircular,
 } from '../services/circularService';
-import { processUploadedDocument } from '../services/documentService';
+import { answerDocumentQuestion } from '../agents/documentAgent';
+import { isRedisConfigured } from '../config/redis';
+import { enqueueJob } from '../queues/queueManager';
+import {
+  executeDocumentProcessingPipeline,
+  processUploadedDocument,
+} from '../services/documentService';
 import { AuthenticatedRequest } from '../types';
 import { recordAuditLog } from '../utils/audit';
 import { AppError, asyncHandler } from '../utils/errors';
@@ -141,7 +147,10 @@ export const updateCircularStatus = asyncHandler<AuthenticatedRequest>(
 
 // --- Documents ---
 export const listMyDocuments = asyncHandler<AuthenticatedRequest>(async (req, res: Response) => {
-  const docs = await AcademicDocument.find({ uploadedBy: req.user!._id })
+  const docs = await AcademicDocument.find({
+    uploadedBy: req.user!._id,
+    isDeleted: { $ne: true },
+  })
     .populate('relatedTaskIds', 'title deadline priority overallStatus')
     .sort({ createdAt: -1 })
     .lean();
@@ -155,34 +164,188 @@ export const uploadDocuments = asyncHandler<AuthenticatedRequest>(async (req, re
     throw new AppError('No files uploaded', 400, 'NO_FILES');
   }
 
-  const results = [];
-  for (const file of files) {
-    const processed = await processUploadedDocument({
-      file,
-      teacherId: req.user!._id,
-      departmentId: req.user!.departmentId!,
-    });
-    results.push(processed);
+  const results = await Promise.all(
+    files.map(async (file) => {
+      const processed = await processUploadedDocument({
+        file,
+        teacherId: req.user!._id,
+        departmentId: req.user!.departmentId!,
+      });
 
-    await recordAuditLog({
-      userId: req.user!._id,
-      action: processed.duplicateDetected ? 'DOCUMENT_DUPLICATE_DETECTED' : 'DOCUMENT_UPLOADED',
-      entityType: 'AcademicDocument',
-      entityId: processed.document._id,
-      departmentId: req.user!.departmentId!,
-      newValue: { name: processed.document.originalName, status: processed.document.processingStatus },
-      req,
-    });
-  }
+      await recordAuditLog({
+        userId: req.user!._id,
+        action: processed.duplicateDetected ? 'DOCUMENT_DUPLICATE_DETECTED' : 'DOCUMENT_UPLOADED',
+        entityType: 'AcademicDocument',
+        entityId: processed.document._id,
+        departmentId: req.user!.departmentId!,
+        newValue: {
+          name: processed.document.originalName,
+          status: processed.document.processingStatus,
+        },
+        req,
+      });
+      return processed;
+    })
+  );
 
   res.status(201).json({ success: true, data: results });
 });
+
+export const getDocumentStatus = asyncHandler<AuthenticatedRequest>(
+  async (req, res: Response) => {
+    const doc = await AcademicDocument.findOne({
+      _id: req.params.id,
+      uploadedBy: req.user!._id,
+      isDeleted: { $ne: true },
+    })
+      .select(
+        '_id originalName processingStatus processingStage progressPercentage processingTimeMs pageCount isPartial errorMessage jobId'
+      )
+      .lean();
+    if (!doc) {
+      throw new AppError('Document not found', 404, 'NOT_FOUND');
+    }
+    res.json({ success: true, data: doc });
+  }
+);
+
+export const getDocumentAnalysis = asyncHandler<AuthenticatedRequest>(
+  async (req, res: Response) => {
+    const doc = await AcademicDocument.findOne({
+      _id: req.params.id,
+      uploadedBy: req.user!._id,
+      isDeleted: { $ne: true },
+    })
+      .populate('relatedTaskIds', 'title deadline priority overallStatus')
+      .lean();
+    if (!doc) {
+      throw new AppError('Document not found', 404, 'NOT_FOUND');
+    }
+    res.json({ success: true, data: doc });
+  }
+);
+
+export const processOrRetryDocument = asyncHandler<AuthenticatedRequest>(
+  async (req, res: Response) => {
+    const doc = await AcademicDocument.findOne({
+      _id: req.params.id,
+      uploadedBy: req.user!._id,
+      isDeleted: { $ne: true },
+    });
+    if (!doc) {
+      throw new AppError('Document not found', 404, 'NOT_FOUND');
+    }
+
+    doc.processingStatus = 'PROCESSING';
+    doc.processingStage = 'RETRYING';
+    doc.progressPercentage = 10;
+    doc.errorMessage = undefined;
+    await doc.save();
+
+    if (isRedisConfigured()) {
+      const job = await enqueueJob({
+        queueName: 'document-intelligence',
+        jobName: 'process-document',
+        data: {
+          documentId: doc._id.toString(),
+          teacherId: req.user!._id.toString(),
+          departmentId: req.user!.departmentId!.toString(),
+        },
+        idempotencyKey: `doc-retry:${doc._id.toString()}:${Date.now()}`,
+      });
+      doc.jobId = job.id ?? null;
+      await doc.save();
+      res.json({ success: true, data: { queued: true, document: doc } });
+      return;
+    }
+
+    const updated = await executeDocumentProcessingPipeline(doc._id);
+    res.json({ success: true, data: { queued: false, document: updated } });
+  }
+);
+
+export const askDocumentQuestionHandler = asyncHandler<AuthenticatedRequest>(
+  async (req, res: Response) => {
+    const { question } = req.body as { question?: string };
+    if (!question?.trim()) {
+      throw new AppError('Question is required', 400, 'EMPTY_QUESTION');
+    }
+
+    const doc = await AcademicDocument.findOne({
+      _id: req.params.id,
+      uploadedBy: req.user!._id,
+      isDeleted: { $ne: true },
+    });
+    if (!doc) {
+      throw new AppError('Document not found', 404, 'NOT_FOUND');
+    }
+
+    if (!doc.extractedText && !doc.extractedInformation) {
+      throw new AppError(
+        'Document has not been extracted yet. Please wait for processing to finish.',
+        400,
+        'DOCUMENT_NOT_READY'
+      );
+    }
+
+    const qa = await answerDocumentQuestion({
+      documentName: doc.originalName,
+      extractedText: doc.extractedText || doc.aiSummary || '',
+      extractedInformation: doc.extractedInformation,
+      question: question.trim(),
+    });
+
+    doc.qaHistory.push({
+      question: question.trim(),
+      answer: qa.answer,
+      pageReferences: qa.pageReferences,
+      createdAt: new Date(),
+    });
+    await doc.save();
+
+    res.json({
+      success: true,
+      data: {
+        answer: qa.answer,
+        pageReferences: qa.pageReferences,
+        groundedInDocument: qa.groundedInDocument,
+        qaHistory: doc.qaHistory,
+      },
+    });
+  }
+);
+
+export const deleteMyDocument = asyncHandler<AuthenticatedRequest>(
+  async (req, res: Response) => {
+    const doc = await AcademicDocument.findOneAndUpdate(
+      { _id: req.params.id, uploadedBy: req.user!._id, isDeleted: { $ne: true } },
+      { isDeleted: true, deletedAt: new Date() },
+      { new: true }
+    );
+    if (!doc) {
+      throw new AppError('Document not found', 404, 'NOT_FOUND');
+    }
+    if (doc.filePath && fs.existsSync(doc.filePath)) {
+      await fs.promises.unlink(doc.filePath).catch(() => undefined);
+    }
+    await recordAuditLog({
+      userId: req.user!._id,
+      action: 'DOCUMENT_DELETED',
+      entityType: 'AcademicDocument',
+      entityId: doc._id,
+      departmentId: req.user!.departmentId!,
+      req,
+    });
+    res.json({ success: true, message: 'Document deleted' });
+  }
+);
 
 export const downloadMyDocument = asyncHandler<AuthenticatedRequest>(
   async (req, res: Response) => {
     const doc = await AcademicDocument.findOne({
       _id: req.params.id,
       uploadedBy: req.user!._id,
+      isDeleted: { $ne: true },
     });
     if (!doc || !fs.existsSync(doc.filePath)) {
       throw new AppError('Document not found', 404, 'NOT_FOUND');

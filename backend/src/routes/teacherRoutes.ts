@@ -31,9 +31,14 @@ import {
 } from '../controllers/v3FeatureController';
 import { downloadCalendarSourceDocument } from '../controllers/academicController';
 import {
+  askDocumentQuestionHandler,
+  deleteMyDocument,
   downloadMyDocument,
+  getDocumentAnalysis,
+  getDocumentStatus,
   listCirculars,
   listMyDocuments,
+  processOrRetryDocument,
   updateCircularStatus,
   uploadDocuments,
   uploadMiddleware,
@@ -86,8 +91,14 @@ router.get('/circulars', listCirculars);
 router.patch('/circulars/:id/status', updateCircularStatus);
 router.get('/documents', listMyDocuments);
 router.post('/documents/upload', uploadMiddleware.array('files', 10), uploadDocuments);
+router.get('/documents/:id/status', getDocumentStatus);
+router.get('/documents/:id/analysis', getDocumentAnalysis);
+router.post('/documents/:id/process', processOrRetryDocument);
+router.post('/documents/:id/retry', processOrRetryDocument);
 router.post('/documents/:id/reprocess', reprocessDocument);
+router.post('/documents/:id/ask', askDocumentQuestionHandler);
 router.get('/documents/:id/download', downloadMyDocument);
+router.delete('/documents/:id', deleteMyDocument);
 
 // Phase 2-8: Approvals, Priority Recommendation, Calendar Sync & AI Assistant
 router.get('/tasks/recommended', getRecommendedTask);

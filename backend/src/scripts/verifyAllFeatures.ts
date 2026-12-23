@@ -2,7 +2,11 @@ import assert from 'assert';
 import crypto from 'crypto';
 import http from 'http';
 import { z } from 'zod';
-import { documentExtractionSchema } from '../agents/documentAgent';
+import {
+  documentExtractionSchema,
+  splitIntoPageAwareChunks,
+} from '../agents/documentAgent';
+import { validateFileMagicBytes } from '../services/documentService';
 import {
   emailClassificationSchema,
   extractEmailAddress,
@@ -391,6 +395,56 @@ async function run() {
     assert.ok(msg.includes('09:00–10:00 — Artificial Intelligence — Lab 1'));
     assert.ok(msg.includes("Today's total classes: 1"));
     assert.ok(msg.includes('- Submit Internal Marks'));
+  });
+
+  // 9. Document Intelligence Performance, Magic Bytes, Page-Aware Chunking & Rich Schema
+  await check('Document Intelligence: Magic-byte validation, page-aware chunking & rich schema', () => {
+    // 9a. Magic-byte validation
+    assert.strictEqual(validateFileMagicBytes(Buffer.from('%PDF-1.7\n...'), '.pdf'), true);
+    assert.strictEqual(validateFileMagicBytes(Buffer.from('MZ\x90\x00exe'), '.pdf'), false);
+    assert.strictEqual(validateFileMagicBytes(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), '.png'), true);
+    assert.strictEqual(validateFileMagicBytes(Buffer.from('Hello circular text'), '.txt'), true);
+    assert.strictEqual(validateFileMagicBytes(Buffer.from([0x00, 0x01, 0x02]), '.txt'), false);
+
+    // 9b. Page-aware chunking preserves [Page N] boundaries
+    const longDoc = `[Page 1]\n${'A'.repeat(11000)}\n[Page 2]\n${'B'.repeat(4000)}`;
+    const chunks = splitIntoPageAwareChunks(longDoc);
+    assert.ok(chunks.length >= 2);
+    assert.ok(chunks[0].startsWith('[Page 1]'));
+
+    // 9c. Rich document schema validation
+    const parsed = documentExtractionSchema.parse({
+      documentCategory: 'Examination Circular',
+      documentType: 'Examination Circular',
+      title: 'CIA-I Question Paper Submission',
+      referenceNumber: 'SECE/EXAM/2026-27/04',
+      summary: 'Submit CIA-I question papers to the exam cell.',
+      whatDocumentSays: 'Faculty must submit CIA-I papers before Jan 15, 2027.',
+      domainClassification: 'Academic',
+      urgencyLevel: 'High',
+      actionRequired: true,
+      deadlineAvailable: true,
+      meetingAvailable: false,
+      sections: [{ heading: 'Submission Guidelines', explanation: 'Submit via Exam Cell.', pageReference: 'Page 1' }],
+      importantDates: [{ date: '2027-01-15', label: 'CIA-I Paper Submission', category: 'Submission deadline', pageReference: 'Page 1' }],
+      mandatoryInstructions: ['Submit sealed question papers by 15 Jan 2027'],
+      risksAndPriorities: [{ item: 'Late submission delay', severity: 'High', isExplicitlyStated: false }],
+      tasks: [
+        {
+          title: 'Submit CIA question papers',
+          description: 'Submit finalized papers to examination cell.',
+          taskCategory: 'EXAMINATION',
+          deadline: '2027-01-15',
+          sourceLocation: 'Page 1',
+          urgencyScore: 85,
+          importanceScore: 90,
+        },
+      ],
+      confidence: 0.96,
+    });
+    assert.strictEqual(parsed.sections.length, 1);
+    assert.strictEqual(parsed.importantDates.length, 1);
+    assert.strictEqual(parsed.mandatoryInstructions.length, 1);
   });
 
   console.log(`\n[VerifyAllFeatures] Completed: ${passed} passed, 0 failed.`);
