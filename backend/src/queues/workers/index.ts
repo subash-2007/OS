@@ -56,7 +56,7 @@ async function handleQueueJob(queueName: QueueName, job: Job<QueueJobPayload>): 
   }
 
   if (queueName === 'document-intelligence' && job.data.documentId) {
-    await executeDocumentProcessingPipeline(String(job.data.documentId));
+    await executeDocumentProcessingPipeline(String(job.data.documentId), job.id ?? null);
     return;
   }
 
@@ -102,12 +102,12 @@ export function startAllWorkers(): Worker<QueueJobPayload>[] {
   // Register persistent repeatable job schedulers for daily timetable summaries, deadline reminders, and email polling
   void Promise.all([
     getQueue('reminder-dispatch').upsertJobScheduler(
-      'repeatable:periodic-dispatch',
+      'repeatable-periodic-dispatch',
       { every: 60_000 },
       { name: 'periodic-dispatch', data: {} }
     ),
     getQueue('email-sync').upsertJobScheduler(
-      'repeatable:periodic-email-poll',
+      'repeatable-periodic-email-poll',
       { every: 5 * 60_000 },
       { name: 'periodic-email-poll', data: {} }
     ),

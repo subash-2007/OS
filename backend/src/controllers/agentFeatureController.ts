@@ -104,7 +104,7 @@ export const reprocessDocument = asyncHandler<AuthenticatedRequest>(
         queueName: 'document-intelligence',
         jobName: 'reprocess-document',
         data: { documentId: doc._id.toString() },
-        idempotencyKey: `doc-reprocess:${doc._id.toString()}:${Date.now()}`,
+        idempotencyKey: `doc-reprocess-${doc._id.toString()}-${Date.now()}`,
       });
       res.json({ success: true, data: { queued: true, document: doc } });
       return;
@@ -184,7 +184,7 @@ export const retryAgentExecutionHandler = asyncHandler<AuthenticatedRequest>(
           teacherId: exec.teacherId.toString(),
           departmentId: exec.departmentId.toString(),
         },
-        idempotencyKey: `retry:${exec.executionId}:${Date.now()}`,
+        idempotencyKey: `retry-${exec.executionId}-${Date.now()}`,
       });
     }
 

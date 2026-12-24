@@ -437,65 +437,90 @@ export interface DocumentAgentRunResult {
 export async function runDocumentAgent(params: {
   filePath: string;
   originalName: string;
-  onStage?: (stage: 'EXTRACTING' | 'OCR_PROCESSING' | 'AI_ANALYZING' | 'VALIDATING_RESULT', progress: number) => Promise<void>;
+  preExtractedText?: string;
+  preExtractedPageCount?: number | null;
+  onStage?: (
+    stage:
+      | 'EXTRACTING'
+      | 'OCR_PROCESSING'
+      | 'PREPARING_CONTEXT'
+      | 'AI_ANALYZING'
+      | 'VALIDATING_RESULT',
+    progress: number
+  ) => Promise<void>;
+  onExtracted?: (extractedText: string, pageCount: number | null) => Promise<void>;
 }): Promise<DocumentAgentRunResult> {
   if (!isGeminiConfigured()) {
     throw new Error('GEMINI_API_KEY is not configured for Document Intelligence Agent.');
   }
 
   const ext = path.extname(params.originalName).toLowerCase();
-  if (params.onStage) await params.onStage('EXTRACTING', 25);
+  let digitalText = params.preExtractedText ?? '';
+  let pageCount: number | null = params.preExtractedPageCount ?? null;
+  let usedOcr = false;
 
-  const digital = await extractDigitalDocument(params.filePath, ext);
-  if (digital.isEncrypted) {
-    throw new Error('Password-protected or encrypted PDF cannot be processed.');
+  if (!digitalText) {
+    if (params.onStage) await params.onStage('EXTRACTING', 20);
+    const digital = await extractDigitalDocument(params.filePath, ext);
+    if (digital.isEncrypted) {
+      throw new Error('PERMANENT: Password-protected or encrypted PDF cannot be processed.');
+    }
+    if (digital.isCorrupted) {
+      throw new Error('PERMANENT: Corrupted or unreadable document file.');
+    }
+
+    const isImage = ['.png', '.jpg', '.jpeg'].includes(ext);
+    const needsOcr = isImage || digital.isScanned;
+
+    if (needsOcr) {
+      usedOcr = true;
+      if (params.onStage) await params.onStage('OCR_PROCESSING', 35);
+      const buffer = await fs.promises.readFile(params.filePath);
+      const inlineParts = [
+        {
+          mimeType: MIME_BY_EXT[ext] || 'application/octet-stream',
+          dataBase64: buffer.toString('base64'),
+        },
+      ];
+
+      if (params.onStage) await params.onStage('AI_ANALYZING', 65);
+      const { data, model, durationMs } = await generateStructuredJson({
+        agentName: 'DocumentIntelligenceAgent',
+        systemInstruction: SYSTEM_INSTRUCTION,
+        userPrompt: `Document Filename: ${params.originalName}\nPerform OCR on the attached file and provide a complete structured analysis and all actionable tasks.`,
+        schema: documentExtractionSchema,
+        responseSchema: DOCUMENT_RESPONSE_SCHEMA,
+        inlineParts,
+        timeoutMs: 60000,
+      });
+
+      if (params.onStage) await params.onStage('VALIDATING_RESULT', 80);
+      const ocrText = `[Gemini Multimodal OCR]\n${data.whatDocumentSays || data.summary}\n${data.importantInstructions ?? ''}`.trim();
+      return {
+        extractedText: ocrText,
+        pageCount: digital.pageCount,
+        usedOcr: true,
+        result: data,
+        model,
+        durationMs,
+      };
+    }
+
+    if (!digital.text.trim()) {
+      throw new Error('PERMANENT: Uploaded document contains no extractable text.');
+    }
+
+    digitalText = digital.text;
+    pageCount = digital.pageCount;
+    if (params.onExtracted) {
+      await params.onExtracted(digitalText, pageCount);
+    }
   }
-  if (digital.isCorrupted) {
-    throw new Error('Corrupted or unreadable document file.');
-  }
 
-  const isImage = ['.png', '.jpg', '.jpeg'].includes(ext);
-  const needsOcr = isImage || digital.isScanned;
+  if (params.onStage) await params.onStage('PREPARING_CONTEXT', 50);
+  const chunks = splitIntoPageAwareChunks(digitalText).slice(0, 6);
 
-  if (needsOcr) {
-    if (params.onStage) await params.onStage('OCR_PROCESSING', 45);
-    const buffer = await fs.promises.readFile(params.filePath);
-    const inlineParts = [
-      {
-        mimeType: MIME_BY_EXT[ext] || 'application/octet-stream',
-        dataBase64: buffer.toString('base64'),
-      },
-    ];
-
-    if (params.onStage) await params.onStage('AI_ANALYZING', 65);
-    const { data, model, durationMs } = await generateStructuredJson({
-      agentName: 'DocumentIntelligenceAgent',
-      systemInstruction: SYSTEM_INSTRUCTION,
-      userPrompt: `Document Filename: ${params.originalName}\nPerform OCR on the attached file and provide a complete structured analysis and all actionable tasks.`,
-      schema: documentExtractionSchema,
-      responseSchema: DOCUMENT_RESPONSE_SCHEMA,
-      inlineParts,
-      timeoutMs: 60000,
-    });
-
-    if (params.onStage) await params.onStage('VALIDATING_RESULT', 90);
-    const ocrText = `[Gemini Multimodal OCR]\n${data.whatDocumentSays || data.summary}\n${data.importantInstructions ?? ''}`.trim();
-    return {
-      extractedText: ocrText,
-      pageCount: digital.pageCount,
-      usedOcr: true,
-      result: data,
-      model,
-      durationMs,
-    };
-  }
-
-  if (!digital.text.trim()) {
-    throw new Error('Uploaded document contains no extractable text.');
-  }
-
-  if (params.onStage) await params.onStage('AI_ANALYZING', 60);
-  const chunks = splitIntoPageAwareChunks(digital.text).slice(0, 6);
+  if (params.onStage) await params.onStage('AI_ANALYZING', 65);
   const chunkResults: DocumentExtractionResult[] = [];
   let lastModel = '';
   let totalDuration = 0;
@@ -522,13 +547,13 @@ export async function runDocumentAgent(params: {
     }
   }
 
-  if (params.onStage) await params.onStage('VALIDATING_RESULT', 90);
+  if (params.onStage) await params.onStage('VALIDATING_RESULT', 80);
   const merged = mergeChunkResults(chunkResults);
 
   return {
-    extractedText: digital.text,
-    pageCount: digital.pageCount,
-    usedOcr: false,
+    extractedText: digitalText,
+    pageCount,
+    usedOcr,
     result: merged,
     model: lastModel,
     durationMs: totalDuration,

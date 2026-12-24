@@ -9,8 +9,8 @@ import {
   ingestOrUpdateCircular,
 } from '../services/circularService';
 import { answerDocumentQuestion } from '../agents/documentAgent';
-import { isRedisConfigured } from '../config/redis';
-import { enqueueJob } from '../queues/queueManager';
+import { DocumentBlob } from '../models/DocumentBlob';
+import { enqueueJob, hasActiveQueueWorker } from '../queues/queueManager';
 import {
   executeDocumentProcessingPipeline,
   processUploadedDocument,
@@ -236,13 +236,24 @@ export const processOrRetryDocument = asyncHandler<AuthenticatedRequest>(
       throw new AppError('Document not found', 404, 'NOT_FOUND');
     }
 
+    // Prevent duplicate jobs if already actively processing within the last 60s
+    if (
+      doc.processingStatus === 'PROCESSING' &&
+      doc.processingStage !== 'RETRYING' &&
+      Date.now() - new Date(doc.updatedAt).getTime() < 60_000
+    ) {
+      res.json({ success: true, data: { queued: false, alreadyProcessing: true, document: doc } });
+      return;
+    }
+
     doc.processingStatus = 'PROCESSING';
     doc.processingStage = 'RETRYING';
     doc.progressPercentage = 10;
     doc.errorMessage = undefined;
     await doc.save();
 
-    if (isRedisConfigured()) {
+    const workerOnline = await hasActiveQueueWorker('document-intelligence');
+    if (workerOnline) {
       const job = await enqueueJob({
         queueName: 'document-intelligence',
         jobName: 'process-document',
@@ -251,7 +262,7 @@ export const processOrRetryDocument = asyncHandler<AuthenticatedRequest>(
           teacherId: req.user!._id.toString(),
           departmentId: req.user!.departmentId!.toString(),
         },
-        idempotencyKey: `doc-retry:${doc._id.toString()}:${Date.now()}`,
+        idempotencyKey: `doc-retry-${doc._id.toString()}-${Date.now()}`,
       });
       doc.jobId = job.id ?? null;
       await doc.save();
@@ -259,8 +270,8 @@ export const processOrRetryDocument = asyncHandler<AuthenticatedRequest>(
       return;
     }
 
-    const updated = await executeDocumentProcessingPipeline(doc._id);
-    res.json({ success: true, data: { queued: false, document: updated } });
+    void executeDocumentProcessingPipeline(doc._id, 'inline-retry').catch(() => undefined);
+    res.json({ success: true, data: { queued: true, document: doc } });
   }
 );
 
@@ -328,6 +339,7 @@ export const deleteMyDocument = asyncHandler<AuthenticatedRequest>(
     if (doc.filePath && fs.existsSync(doc.filePath)) {
       await fs.promises.unlink(doc.filePath).catch(() => undefined);
     }
+    await DocumentBlob.deleteOne({ documentId: doc._id });
     await recordAuditLog({
       userId: req.user!._id,
       action: 'DOCUMENT_DELETED',

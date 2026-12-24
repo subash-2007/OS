@@ -5,8 +5,10 @@ export type DocumentProcessingStage =
   | 'VALIDATING'
   | 'EXTRACTING'
   | 'OCR_PROCESSING'
+  | 'PREPARING_CONTEXT'
   | 'AI_ANALYZING'
   | 'VALIDATING_RESULT'
+  | 'SAVING_ANALYSIS'
   | 'COMPLETED'
   | 'FAILED'
   | 'RETRYING';
@@ -85,8 +87,10 @@ const academicDocumentSchema = new Schema<IAcademicDocument>(
         'VALIDATING',
         'EXTRACTING',
         'OCR_PROCESSING',
+        'PREPARING_CONTEXT',
         'AI_ANALYZING',
         'VALIDATING_RESULT',
+        'SAVING_ANALYSIS',
         'COMPLETED',
         'FAILED',
         'RETRYING',

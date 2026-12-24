@@ -61,6 +61,11 @@ export function getQueue(name: QueueName): Queue<QueueJobPayload> {
   return queue;
 }
 
+export function sanitizeBullMqJobId(raw: string): string {
+  // BullMQ v5 forbids ':' in custom job IDs
+  return raw.replace(/:/g, '-');
+}
+
 /**
  * Enqueues a persistent, idempotent job.
  * Using `idempotencyKey` as BullMQ `jobId` prevents duplicate enqueueing while
@@ -76,10 +81,21 @@ export async function enqueueJob(params: {
 }) {
   const queue = getQueue(params.queueName);
   return queue.add(params.jobName, params.data, {
-    jobId: params.idempotencyKey,
+    jobId: sanitizeBullMqJobId(params.idempotencyKey),
     delay: params.delayMs,
     attempts: params.attempts ?? DEFAULT_JOB_OPTIONS.attempts,
   });
+}
+
+export async function hasActiveQueueWorker(queueName: QueueName): Promise<boolean> {
+  if (!isRedisConfigured()) return false;
+  try {
+    const queue = getQueue(queueName);
+    const count = await queue.getWorkersCount();
+    return count > 0;
+  } catch {
+    return false;
+  }
 }
 
 export async function getQueuesHealth(): Promise<{

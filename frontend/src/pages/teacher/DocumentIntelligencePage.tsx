@@ -128,12 +128,14 @@ interface DocumentItem {
 const NOT_MENTIONED = 'Not specified';
 
 const STAGE_LABELS: Record<string, string> = {
-  UPLOADED: 'Uploading document',
+  UPLOADED: 'Uploaded (queued)',
   VALIDATING: 'Validating file',
-  EXTRACTING: 'Extracting content',
+  EXTRACTING: 'Extracting document',
   OCR_PROCESSING: 'Running multimodal OCR',
-  AI_ANALYZING: 'Generating intelligent analysis',
-  VALIDATING_RESULT: 'Finalizing results',
+  PREPARING_CONTEXT: 'Preparing document context',
+  AI_ANALYZING: 'Gemini AI analysis',
+  VALIDATING_RESULT: 'Validating AI response',
+  SAVING_ANALYSIS: 'Saving analysis',
   COMPLETED: 'Completed',
   FAILED: 'Failed',
   RETRYING: 'Retrying processing',
@@ -579,7 +581,14 @@ export const DocumentIntelligencePage: React.FC = () => {
                 {isProcessing && (
                   <div className="space-y-1">
                     <div className="flex justify-between text-[11px] font-medium text-blue-700">
-                      <span>{stageLabel}</span>
+                      <span>
+                        {stageLabel} • Elapsed:{' '}
+                        {Math.max(
+                          0,
+                          Math.floor((Date.now() - new Date(doc.createdAt).getTime()) / 1000)
+                        )}
+                        s
+                      </span>
                       <span>{pct}%</span>
                     </div>
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">

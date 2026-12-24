@@ -1,20 +1,22 @@
+import { UnrecoverableError } from 'bullmq';
 import crypto from 'crypto';
 import fs from 'fs';
 import mammoth from 'mammoth';
+import os from 'os';
 import path from 'path';
 import { Types } from 'mongoose';
 import * as XLSX from 'xlsx';
 import { runDocumentAgent } from '../agents/documentAgent';
-import { isGeminiConfigured } from '../config/gemini';
-import { isRedisConfigured } from '../config/redis';
+import { GeminiError, isGeminiConfigured } from '../config/gemini';
 import {
   AcademicDocument,
   DocumentProcessingStage,
   IAcademicDocument,
 } from '../models/AcademicDocument';
 import { AIProcessingLog } from '../models/AIProcessingLog';
+import { DocumentBlob } from '../models/DocumentBlob';
 import { orchestrateExtractionToApproval } from '../orchestrator/orchestratorService';
-import { enqueueJob } from '../queues/queueManager';
+import { enqueueJob, hasActiveQueueWorker } from '../queues/queueManager';
 import { runCentralAIWorkflow } from './aiWorkflowService';
 import { AppError } from '../utils/errors';
 
@@ -205,8 +207,12 @@ export async function updateDocumentStage(
     processingStatus: 'PENDING' | 'PROCESSING' | 'PROCESSED' | 'FAILED';
     errorMessage: string | null;
     processingTimeMs: number | null;
-  }>
+  }>,
+  jobId?: string | null
 ) {
+  console.log(
+    `[DocumentPipeline] docId=${String(docId)} jobId=${jobId ?? 'inline'} stage=${stage} progress=${progressPercentage}%`
+  );
   await AcademicDocument.findByIdAndUpdate(docId, {
     processingStage: stage,
     progressPercentage,
@@ -214,26 +220,67 @@ export async function updateDocumentStage(
   });
 }
 
-export async function executeDocumentProcessingPipeline(docId: string | Types.ObjectId) {
+async function resolveReadableFilePath(
+  doc: IAcademicDocument
+): Promise<{ pathToRead: string; cleanupTemp: boolean }> {
+  if (doc.filePath && fs.existsSync(doc.filePath)) {
+    return { pathToRead: doc.filePath, cleanupTemp: false };
+  }
+
+  const blob = await DocumentBlob.findOne({ documentId: doc._id });
+  if (!blob) {
+    throw new Error(
+      'PERMANENT: Uploaded file is unavailable on disk and blob storage. Please re-upload.'
+    );
+  }
+
+  const safeExt = path.extname(doc.originalName) || '.bin';
+  const tempPath = path.join(os.tmpdir(), `facultyos-${doc._id.toString()}${safeExt}`);
+  await fs.promises.writeFile(tempPath, blob.data);
+  return { pathToRead: tempPath, cleanupTemp: true };
+}
+
+export async function executeDocumentProcessingPipeline(
+  docId: string | Types.ObjectId,
+  jobId?: string | null
+) {
   const doc = await AcademicDocument.findById(docId);
   if (!doc || doc.isDeleted) return null;
 
   const startedAt = Date.now();
+  let tempPathToClean: string | null = null;
 
   try {
-    await updateDocumentStage(doc._id, 'EXTRACTING', 20, {
-      processingStatus: 'PROCESSING',
-      errorMessage: null,
-    });
+    await updateDocumentStage(
+      doc._id,
+      'VALIDATING',
+      10,
+      { processingStatus: 'PROCESSING', errorMessage: null },
+      jobId
+    );
+
+    const { pathToRead, cleanupTemp } = await resolveReadableFilePath(doc);
+    if (cleanupTemp) tempPathToClean = pathToRead;
 
     if (isGeminiConfigured()) {
       const agentRes = await runDocumentAgent({
-        filePath: doc.filePath,
+        filePath: pathToRead,
         originalName: doc.originalName,
+        preExtractedText: doc.isPartial && doc.extractedText ? doc.extractedText : undefined,
+        preExtractedPageCount: doc.pageCount ?? null,
         onStage: async (stage, progress) => {
-          await updateDocumentStage(doc._id, stage, progress);
+          await updateDocumentStage(doc._id, stage, progress, undefined, jobId);
+        },
+        onExtracted: async (extractedText, pageCount) => {
+          await AcademicDocument.findByIdAndUpdate(doc._id, {
+            extractedText: extractedText.slice(0, 60000),
+            pageCount,
+            isPartial: true,
+          });
         },
       });
+
+      await updateDocumentStage(doc._id, 'SAVING_ANALYSIS', 90, undefined, jobId);
 
       doc.extractedText = agentRes.extractedText.slice(0, 60000);
       doc.pageCount = agentRes.pageCount;
@@ -277,12 +324,15 @@ export async function executeDocumentProcessingPipeline(docId: string | Types.Ob
         });
       }
 
+      console.log(
+        `[DocumentPipeline] docId=${doc._id.toString()} jobId=${jobId ?? 'inline'} stage=COMPLETED progress=100% durationMs=${doc.processingTimeMs}`
+      );
       return doc;
     }
 
-    // Legacy fallback when Gemini key is not configured
+    // Fallback when Gemini key is not configured
     const ext = path.extname(doc.originalName);
-    const extractedText = await extractTextFromFile(doc.filePath, ext);
+    const extractedText = await extractTextFromFile(pathToRead, ext);
     doc.extractedText = extractedText.slice(0, 20000);
     const aiResult = await runCentralAIWorkflow({
       sourceType: 'DOCUMENT',
@@ -296,6 +346,7 @@ export async function executeDocumentProcessingPipeline(docId: string | Types.Ob
     if (!aiResult.configured || !aiResult.extracted) {
       doc.processingStatus = 'FAILED';
       doc.processingStage = 'FAILED';
+      doc.progressPercentage = 0;
       doc.errorMessage = aiResult.errorMessage || 'AI integration is not configured.';
       await doc.save();
       return doc;
@@ -309,14 +360,27 @@ export async function executeDocumentProcessingPipeline(docId: string | Types.Ob
     await doc.save();
     return doc;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Document processing failed';
-    doc.processingStatus = 'FAILED';
-    doc.processingStage = 'FAILED';
-    doc.errorMessage = msg;
-    doc.processingTimeMs = Date.now() - startedAt;
-    // Preserve any partially extracted text if available
-    doc.isPartial = Boolean(doc.extractedText && doc.extractedText.length > 0);
-    await doc.save();
+    const rawMsg = err instanceof Error ? err.message : 'Document processing failed';
+    const isPermanent =
+      rawMsg.startsWith('PERMANENT:') || (err instanceof GeminiError && !err.retryable);
+    const cleanMsg = rawMsg.replace(/^PERMANENT:\s*/i, '');
+    const durationMs = Date.now() - startedAt;
+
+    console.error(
+      `[DocumentPipeline] docId=${doc._id.toString()} jobId=${jobId ?? 'inline'} stage=FAILED permanent=${isPermanent} durationMs=${durationMs} error=${cleanMsg}`
+    );
+
+    const latest = await AcademicDocument.findById(doc._id);
+    const hasExtracted = Boolean(latest?.extractedText && latest.extractedText.length > 0);
+
+    await AcademicDocument.findByIdAndUpdate(doc._id, {
+      processingStatus: 'FAILED',
+      processingStage: 'FAILED',
+      progressPercentage: 0,
+      errorMessage: cleanMsg,
+      processingTimeMs: durationMs,
+      isPartial: hasExtracted,
+    });
 
     await AIProcessingLog.create({
       sourceType: 'DOCUMENT',
@@ -326,10 +390,18 @@ export async function executeDocumentProcessingPipeline(docId: string | Types.Ob
       modelProvider: 'gemini',
       processingStatus: 'FAILED',
       confidenceScore: 0,
-      errorDetails: msg,
-      processingDurationMs: doc.processingTimeMs,
+      errorDetails: cleanMsg,
+      processingDurationMs: durationMs,
     });
+
+    if (isPermanent) {
+      throw new UnrecoverableError(cleanMsg);
+    }
     throw err;
+  } finally {
+    if (tempPathToClean) {
+      await fs.promises.unlink(tempPathToClean).catch(() => undefined);
+    }
   }
 }
 
@@ -383,7 +455,7 @@ export async function processUploadedDocument(params: {
     fileHash,
     processingStatus: cached ? 'PROCESSED' : 'PROCESSING',
     processingStage: cached ? 'COMPLETED' : 'UPLOADED',
-    progressPercentage: cached ? 100 : 10,
+    progressPercentage: cached ? 100 : 0,
     ...(cached
       ? {
           pageCount: cached.pageCount ?? null,
@@ -395,11 +467,19 @@ export async function processUploadedDocument(params: {
       : {}),
   });
 
+  // Persist file bytes in MongoDB DocumentBlob so separate Render worker containers can access it
+  await DocumentBlob.findOneAndUpdate(
+    { documentId: doc._id },
+    { documentId: doc._id, mimeType: params.file.mimetype, data: buffer },
+    { upsert: true }
+  );
+
   if (cached) {
     return { document: doc, duplicateDetected: false, cacheHit: true };
   }
 
-  if (isRedisConfigured()) {
+  const workerOnline = await hasActiveQueueWorker('document-intelligence');
+  if (workerOnline) {
     const job = await enqueueJob({
       queueName: 'document-intelligence',
       jobName: 'process-document',
@@ -408,19 +488,14 @@ export async function processUploadedDocument(params: {
         teacherId: params.teacherId.toString(),
         departmentId: params.departmentId.toString(),
       },
-      idempotencyKey: `doc:${doc._id.toString()}`,
+      idempotencyKey: `doc-${doc._id.toString()}`,
     });
     doc.jobId = job.id ?? null;
     await doc.save();
     return { document: doc, duplicateDetected: false, cacheHit: false };
   }
 
-  try {
-    await executeDocumentProcessingPipeline(doc._id);
-  } catch {
-    // Error is already recorded on doc.processingStatus = 'FAILED'
-  }
-
-  const refreshed = await AcademicDocument.findById(doc._id);
-  return { document: refreshed ?? doc, duplicateDetected: false, cacheHit: false };
+  // Fallback when no dedicated worker is currently listening: run async in background (never stall at 10%)
+  void executeDocumentProcessingPipeline(doc._id, 'inline-async').catch(() => undefined);
+  return { document: doc, duplicateDetected: false, cacheHit: false };
 }
